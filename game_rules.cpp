@@ -5,10 +5,12 @@
 
 #include "GL/freeglut.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
 #include <iostream>
+#include <random>
 #include <utility>
 
 using std::cout;
@@ -19,7 +21,10 @@ const char* kStars =
     "*****************************************************************************************";
 }
 
-Game::Game() { initTables(); }
+Game::Game() {
+    initTables();
+    for (int i = 0; i < 52; ++i) { perm_[i] = i; faceCard_[i] = -1; }
+}
 
 float Game::nowSeconds() {
     // Original: (float)(clock() / 1000.0); clock() counts from process start.
@@ -541,10 +546,23 @@ int Game::bestPossibleRank(int player, int newCard, int deckCardRevealed, int ve
 // Shuffle and deal (0x403340)
 // ---------------------------------------------------------------------------
 void Game::deal() {
-    playerType_[0] = allAi_ ? 1 : 0;
-    for (int p = 1; p < kMaxPlayers; ++p) playerType_[p] = 1;
-    msvcSrand(fixedSeed_ ? seed_ : (unsigned)std::time(nullptr));
+    // Seats with a connected human are played by hand; the rest by the AI.
+    for (int p = 0; p < kMaxPlayers; ++p) playerType_[p] = seatIsHuman(p) ? 0 : 1;
+
+    unsigned seed;
+    if (fixedSeed_) seed = seed_;
+    else if (mode_ == Mode::Host) seed = std::random_device{}();  // a time seed could be guessed by a joiner
+    else seed = (unsigned)std::time(nullptr);
+    msvcSrand(seed);
     if (fixedSeed_) seed_++;  // next game in the same session gets a new deal
+
+    // Card ids sent to joiners are shuffled independently of the deal, so the id
+    // of a face-down card says nothing about which card it is.
+    for (int i = 0; i < 52; ++i) perm_[i] = i;
+    if (mode_ == Mode::Host) {
+        std::mt19937 g(std::random_device{}());
+        std::shuffle(perm_, perm_ + 52, g);
+    }
 
     numPlayers_ = 4;
     round_ = 0;
@@ -612,10 +630,55 @@ bool Game::clickInSlot(int slot) const {
            s.y - halfCard_ < clickY_ && clickY_ < s.y + halfCard_;
 }
 
+// Slots never overlap, so a click hits at most one. -1 = table / outside.
+int Game::slotUnderClick() const {
+    for (int s = 0; s < 27; ++s)
+        if (clickInSlot(s)) return s;
+    return -1;
+}
+
+bool Game::seatIsHuman(int seat) const {
+    if (seat == 0) return !allAi_;   // the local player (or the host) sits at 1P
+    return seatHuman_[seat];
+}
+
+// Whose clicks the state machine listens to right now.
+bool Game::clickAccepted(int seat) const {
+    switch (state_) {
+    case 1: case 2: case 3: return seat == current_;
+    case 5: return seat == 0 || seatHuman_[seat];   // any player may start the next deal
+    case kStateLobby: return seat == 0;             // only the host starts the first game
+    default: return false;
+    }
+}
+
+void Game::printStandings() const {
+    cout << kStars << endl;
+    for (int i = numPlayers_; i >= 1; --i) {
+        const Result& r = results_[i - 1];
+        cout << "Player " << i << " in No. " << r.place << " place with ";
+        printRank(r.rank);
+        if (r.value2 == -1) {
+            if (r.rank != 9 && r.rank != 0) {
+                cout << " (";
+                printValue(r.value1);
+                cout << ')';
+            }
+        } else {
+            cout << " (";
+            printValue(r.value1);
+            cout << "s over ";
+            printValue(r.value2);
+            cout << "s)";
+        }
+        cout << endl;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Turn state machine (body of the display callback after drawing, 0x4043f8..)
 // ---------------------------------------------------------------------------
-void Game::advance(int clicked) {
+void Game::advance(int clicked, int clickSlot) {
     auto wobbleRand = [&]() {
         int r = msvcRand() % 100;
         return (float)((r / 99.0 * 2.0 + 2.0) * scale_);
@@ -722,8 +785,8 @@ void Game::advance(int clicked) {
             if (type == 0) {
                 if (cachedRank_ == -1) announce(false, offered);  // shown as a hint
                 if (clicked != 1) return;
-                if (clickInSlot(kDiscardSlot)) { cachedRank_ = -1; discardChoice_ = 1; return; }
-                if (clickInSlot(kDeckSlot)) { cachedRank_ = -1; discardChoice_ = 0; return; }
+                if (clickSlot == kDiscardSlot) { cachedRank_ = -1; discardChoice_ = 1; return; }
+                if (clickSlot == kDeckSlot) { cachedRank_ = -1; discardChoice_ = 0; return; }
                 return;
             }
             cout << "INVALID PLAYER TYPE" << endl;
@@ -780,10 +843,10 @@ void Game::advance(int clicked) {
             if (type == 0) {
                 if (cachedRank_ == -1) announce(true, offered);
                 if (clicked != 1) return;
-                if (clickInSlot(kDiscardSlot)) { cachedRank_ = -1; deckChoice_ = 0; return; }
+                if (clickSlot == kDiscardSlot) { cachedRank_ = -1; deckChoice_ = 0; return; }
                 for (int i = 0; i < 5; ++i) {
                     if (faceDown_[current_ * 5 + i] != 1) continue;
-                    if (clickInSlot(current_ * 5 + i)) {
+                    if (clickSlot == current_ * 5 + i) {
                         cachedRank_ = -1;
                         deckChoice_ = 1;
                         targetSlot_ = i;
@@ -841,7 +904,7 @@ void Game::advance(int clicked) {
                 if (clicked != 1) return;
                 for (int i = 0; i < 5; ++i) {
                     if (faceDown_[current_ * 5 + i] != 1) continue;
-                    if (clickInSlot(current_ * 5 + i)) { targetSlot_ = i; return; }
+                    if (clickSlot == current_ * 5 + i) { targetSlot_ = i; return; }
                 }
                 return;
             }
@@ -973,32 +1036,20 @@ void Game::advance(int clicked) {
         for (int p = 1; p < numPlayers_; ++p)
             if (results_[p].place > worst) { worst = results_[p].place; lastLoser_ = results_[p].player; }
 
-        cout << kStars << endl;
-        for (int i = numPlayers_; i >= 1; --i) {
-            const Result& r = results_[i - 1];
-            cout << "Player " << i << " in No. " << r.place << " place with ";
-            printRank(r.rank);
-            if (r.value2 == -1) {
-                if (r.rank != 9 && r.rank != 0) {
-                    cout << " (";
-                    printValue(r.value1);
-                    cout << ')';
-                }
-            } else {
-                cout << " (";
-                printValue(r.value1);
-                cout << "s over ";
-                printValue(r.value2);
-                cout << "s)";
-            }
-            cout << endl;
-        }
+        printStandings();
         state_ = 5;
         return;
     }
 
     case 5:  // game over: click anywhere for a new deal
         if (clicked == 1) state_ = 0;
+        return;
+
+    case kStateLobby:  // host waiting for players: the host clicks to deal
+        if (clicked == 1) {
+            cout << "Starting game with " << humanCount() << " human player(s)" << endl;
+            state_ = 0;
+        }
         return;
 
     default:
@@ -1010,11 +1061,7 @@ void Game::advance(int clicked) {
 // GLUT callbacks
 // ---------------------------------------------------------------------------
 void Game::display() {
-    const int clicked = clickFlag_;
-    clickFlag_ = 0;
-
-    // The original redraws at most 120 times per second but advances the game
-    // on every call.
+    // The original redraws at most 120 times per second.
     float now = nowSeconds();
     if (!(now - lastDraw_ < 1.0 / 120.0)) {
         lastDraw_ = now;
@@ -1023,18 +1070,60 @@ void Game::display() {
         glFlush();
         glutSwapBuffers();
     }
+}
 
-    // Nothing happens while any card is still moving.
-    for (int i = 0; i < 52; ++i)
-        if (cards_[i].done == 0) return;
+// Called from the GLUT idle callback. The original advanced the game inside
+// the display callback; it now runs here so the host keeps the game (and the
+// network) going even while its window is minimised and not being redrawn.
+void Game::tick() {
+    const float now = nowSeconds();
+    if (mode_ == Mode::Client) {
+        clientPollNetwork(now);
+        updateTitle();
+        return;
+    }
+    if (mode_ == Mode::Host) hostPollNetwork(now);
+    // A local game waits while its menu is open (a network game can't).
+    if (mode_ == Mode::Local && screen_ != Screen::None) return;
 
-    advance(clicked);
+    // A card is finished once its animation time has run out (drawCard sets the
+    // same flag while drawing; doing it here too keeps a hidden window going).
+    bool allDone = true;
+    for (int i = 0; i < 52; ++i) {
+        CardAnim& a = cards_[i];
+        if (a.done == 0 && a.start + a.duration < now) a.done = 1;
+        if (a.done == 0) allDone = false;
+    }
+
+    // Nothing happens while any card is still moving; clicks made meanwhile are
+    // dropped, as in the original. Otherwise the first click from the player
+    // whose turn it is gets through.
+    int clicked = 0, clickSlot = -1;
+    if (allDone) {
+        for (const Click& c : clicks_) {
+            if (!clickAccepted(c.seat)) continue;
+            clicked = 1;
+            clickSlot = c.slot;
+            break;
+        }
+    }
+    clicks_.clear();
+    if (allDone) advance(clicked, clickSlot);
+
+    if (mode_ == Mode::Host) {
+        hostBroadcast(false);
+        updateTitle();
+    }
 }
 
 void Game::mouse(int button, int state, int x, int y) {
     // GLUT_LEFT_BUTTON = 0, GLUT_UP = 1. Only left releases do anything.
     if (button != 0 || state == 0) return;
-    clickFlag_ = 1;
+    if (screen_ != Screen::None) {   // a menu is open: it gets the click, not the table
+        menuClick(x, y);
+        return;
+    }
+    if (state_ == kStateIdle) return;
     float t = (float)std::tan(fovY_ * (3.14159265358979323846 / 180.0) * 0.5);
     float nx = (float)x / (float)(winW_ - 1);
     nx = nx * 2.0f - 1.0f;
@@ -1042,4 +1131,17 @@ void Game::mouse(int button, int state, int x, int y) {
     clickX_ = aspect * t * nx;
     float ny = (float)y / (float)(winH_ - 1);
     clickY_ = -t * (ny * 2.0f - 1.0f);
+
+    // Clicks travel as slot numbers, so every player can have their own window
+    // size and their own seat at the bottom of the screen.
+    const int slot = slotUnderClick();
+    if (mode_ == Mode::Client) {
+        if (server_ && server_->alive() && welcomed_) {
+            net::Writer w;
+            w.i8(slot);
+            server_->send(net::kMsgClick, w.buf);
+        }
+        return;
+    }
+    clicks_.push_back(Click{localSeat_, slot});
 }

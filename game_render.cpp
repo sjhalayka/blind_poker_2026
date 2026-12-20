@@ -45,11 +45,20 @@ bool loadFromSearchPath(const char* name, TgaImage& img) {
 // Textures and atlas coordinates (0x409d20)
 // ---------------------------------------------------------------------------
 bool Game::loadTextures() {
-    TgaImage cardImg, rankImg;
+    TgaImage cardImg, rankImg, fontImg;
     if (!loadFromSearchPath("card_texture.tga", cardImg)) return false;
     if (!loadFromSearchPath("rank_texture.tga", rankImg)) return false;
+    if (!loadFromSearchPath("font_texture.tga", fontImg)) return false;
     cardTex_ = createTexture(cardImg.width, cardImg.height, cardImg.rgba.data());
     rankTex_ = createTexture(rankImg.width, rankImg.height, rankImg.rgba.data());
+    // Menu font: drawn at many sizes, so it gets mipmaps.
+    fontTex_ = createTexture(fontImg.width, fontImg.height, fontImg.rgba.data());
+    glBindTexture(GL_TEXTURE_2D, fontTex_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 0);
 
     // Card faces: 8x8 grid of 1/8 tiles, card n at column n%8, row n/8.
     for (int c = 0; c < 52; ++c) {
@@ -70,7 +79,8 @@ bool Game::loadTextures() {
 void Game::freeTextures() {
     if (cardTex_) glDeleteTextures(1, &cardTex_);
     if (rankTex_) glDeleteTextures(1, &rankTex_);
-    cardTex_ = rankTex_ = 0;
+    if (fontTex_) glDeleteTextures(1, &fontTex_);
+    cardTex_ = rankTex_ = fontTex_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -112,24 +122,33 @@ void Game::computeLayout() {
     halfH_ = (float)(tableH * S * 0.5);
     halfCard_ = (float)(S * 0.5);
 
-    // Players are rows, player 4 (unused with 4 players) at the top.
+    // Players are rows, player 4 (unused with 4 players) at the top. Row 0 (just
+    // above the piles) is the local player's seat; in a network game the other
+    // seats follow in turn order going up, so everyone sees their own hand at
+    // the bottom. With localSeat_ = 0 this is exactly the original layout.
     const float step = (float)(S * 1.25);
+    Vec3 rows[5][5];
     float x = (float)(S * 0.75) - halfW_;
     float y = halfH_ - (float)(S * 0.75);
-    for (int i = 0; i < 5; ++i) { slots_[20 + i] = {x, y, 0.0f}; x += step; }
-    for (int p = 3; p >= 0; --p)
+    for (int i = 0; i < 5; ++i) { rows[4][i] = {x, y, 0.0f}; x += step; }
+    for (int r = 3; r >= 0; --r)
         for (int i = 0; i < 5; ++i)
-            slots_[p * 5 + i] = {slots_[(p + 1) * 5 + i].x, slots_[(p + 1) * 5 + i].y - step, 0.0f};
+            rows[r][i] = {rows[r + 1][i].x, rows[r + 1][i].y - step, 0.0f};
     const float gap = (float)(S * 0.25);
-    for (int i = 0; i < 5; ++i) slots_[i].y -= gap;
-    const float pileY = slots_[0].y - (float)(S * 1.5);
+    for (int i = 0; i < 5; ++i) rows[0][i].y -= gap;
+    for (int p = 0; p < 5; ++p) {
+        const int row = p >= kSeats ? p : (p - localSeat_ + kSeats) % kSeats;
+        for (int i = 0; i < 5; ++i) slots_[p * 5 + i] = rows[row][i];
+    }
+    const float pileY = rows[0][0].y - (float)(S * 1.5);
     slots_[kDiscardSlot] = {-S, pileY, 0.0f};
     slots_[kDeckSlot] = {S, pileY, 0.0f};
 
     // Projection exactly as the original: perspective + lookAt from z = 1.
     Mat4 proj = Mat4::perspective(fovY_, (double)winW_ / (double)winH_, 0.1, 1.1);
     Mat4 view = Mat4::lookAt(0, 0, 1, 0, 0, 0, 0, 1, 0);
-    gfx_.setProjection(proj * view);
+    tableProj_ = proj * view;
+    gfx_.setProjection(tableProj_);
     gfx_.loadIdentity();
 }
 
@@ -217,7 +236,9 @@ int Game::drawCard(int card, float now, int raiseDiscard, int raiseDeck) {
     gfx_.begin();
     // Face (wound clockwise, so it is visible once the card is turned 180 degrees).
     gfx_.color(1, 1, 1, 1);
-    const float* uv = cardUV_[card];
+    // A joiner only learns a card's face once it is turned up (faceOf = -1 before).
+    const int face = faceOf(card);
+    const float* uv = face >= 0 ? cardUV_[face] : backUV_;
     gfx_.texCoord(uv[0], uv[1]); gfx_.vertex(h, (float)(S * 0.5), 0);
     gfx_.texCoord(uv[2], uv[3]); gfx_.vertex(h, (float)(S * -0.5), 0);
     gfx_.texCoord(uv[4], uv[5]); gfx_.vertex(-h, (float)(S * -0.5), 0);
@@ -325,10 +346,12 @@ void Game::render(float now) {
     if (allDone) {
         const float cycle = (float)std::fmod((double)now, 2.0);
         const float pulse = (float)((std::sin(cycle * 6.28319 * 0.5) + 1.0) * 0.5);
-        // Red while a computer player is thinking, green when it is your move.
-        float hr, hg;
+        // Red while a computer player is thinking, green when it is your move,
+        // blue while another human player (network game) is deciding.
+        float hr, hg, hb = 0.0f;
         if (playerType_[current_] == 1) { hr = 1.0f; hg = 0.0f; }
-        else { hr = 0.0f; hg = 1.0f; }
+        else if (current_ == localSeat_ || mode_ == Mode::Local) { hr = 0.0f; hg = 1.0f; }
+        else { hr = 0.2f; hg = 0.55f; hb = 1.0f; }
 
         // The original runs this block once per hand position, so the pile
         // highlights are drawn five times on top of each other.
@@ -337,16 +360,16 @@ void Game::render(float now) {
             const int card = hand_[handSlot];
             const bool handHint = card != -1 && faceDown_[handSlot] == 1 && cards_[card].done == 1;
             if (state_ == 1) {
-                drawHighlight(kDiscardSlot, 0.0f, hr, hg, 0.0f, pulse);
-                drawHighlight(kDeckSlot, 0.0f, hr, hg, 0.0f, pulse);
+                drawHighlight(kDiscardSlot, 0.0f, hr, hg, hb, pulse);
+                drawHighlight(kDeckSlot, 0.0f, hr, hg, hb, pulse);
             } else if (state_ == 2) {
-                drawHighlight(kDiscardSlot, 0.0f, hr, hg, 0.0f, pulse);
+                drawHighlight(kDiscardSlot, 0.0f, hr, hg, hb, pulse);
                 drawHighlight(kDeckSlot, S, 1.0f, kHeldGreen, 0.0f, 1.0f);
-                if (handHint) drawHighlight(handSlot, 0.0f, hr, hg, 0.0f, pulse);
+                if (handHint) drawHighlight(handSlot, 0.0f, hr, hg, hb, pulse);
             } else if (state_ == 3) {
                 if (discardChoice_ == 1) drawHighlight(kDiscardSlot, S, 1.0f, kHeldGreen, 0.0f, 1.0f);
                 else if (deckChoice_ == 1) drawHighlight(kDeckSlot, S, 1.0f, kHeldGreen, 0.0f, 1.0f);
-                if (handHint) drawHighlight(handSlot, 0.0f, hr, hg, 0.0f, pulse);
+                if (handHint) drawHighlight(handSlot, 0.0f, hr, hg, hb, pulse);
             }
         }
 
@@ -437,7 +460,11 @@ void Game::render(float now) {
     // "1P".."4P" tags; the active player (or the winner) is fully opaque.
     for (int p = 0; p < numPlayers_; ++p) {
         float alpha = 0.25f;
-        bool lit = state_ == 5 ? results_[p].place == 1 : p == current_;
+        bool lit;
+        if (state_ == 5) lit = results_[p].place == 1;
+        else if (state_ == kStateLobby) lit = p == 0 || seatTaken_[p];  // seats already filled
+        else if (state_ == kStateIdle) lit = false;                      // no game yet
+        else lit = p == current_;
         if (lit) alpha = 1.0f;
         const Vec3& first = slots_[p * 5];
         gfx_.pushMatrix();
@@ -479,4 +506,7 @@ void Game::render(float now) {
     gfx_.disableTexture();
     gfx_.disableBlend();
     gfx_.popMatrix();
+
+    // Menus, the lobby panel and the status bar go on top (game_menu.cpp).
+    renderOverlay(now);
 }
