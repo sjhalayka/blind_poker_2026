@@ -3,7 +3,7 @@
 // original, including its quirks, so that the AI plays the same way.
 #include "game.hpp"
 
-#include <GL/freeglut.h>
+#include "GL/freeglut.h"
 
 #include <chrono>
 #include <cmath>

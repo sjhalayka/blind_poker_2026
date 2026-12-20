@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     glutInitDisplayMode(GLUT_RGBA | GLUT_ALPHA | GLUT_DOUBLE | GLUT_DEPTH);
     glutInitWindowPosition(0, 0);
     glutInitWindowSize(game.windowWidth(), game.windowHeight());
-    g_window = glutCreateWindow("Blind Poker (Alpha) - Copyright 2011 Steve Black et al.");
+    g_window = glutCreateWindow("Blind Poker (Alpha) - Copyright 2026 Steve Black et al.");
 
     glewExperimental = GL_TRUE;
     GLenum err = glewInit();

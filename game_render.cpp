@@ -3,7 +3,7 @@
 // the original, with the same vertex order, colours and texture coordinates.
 #include "game.hpp"
 
-#include <GL/freeglut.h>
+#include "GL/freeglut.h"
 
 #include <cmath>
 #include <cstdio>
@@ -32,6 +32,7 @@ bool loadFromSearchPath(const char* name, TgaImage& img) {
         std::string("assets/") + name,
         std::string("../assets/") + name,
         std::string("../") + name,
+        std::string("./") + name,
     };
     for (const auto& path : candidates)
         if (loadTga(path, img)) return true;
