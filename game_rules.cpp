@@ -1,6 +1,7 @@
 // Rules, hand evaluation, AI and the turn state machine of Blind Poker,
-// reconstructed from hp_glut.exe (2011). The logic intentionally mirrors the
-// original, including its quirks, so that the AI plays the same way.
+// reconstructed from hp_glut.exe (2011). The rules mirror the original,
+// including its quirks. The computer player does not: the original's rules of
+// thumb have been replaced by the much stronger one in poker_ai.hpp.
 #include "game.hpp"
 
 #include "GL/freeglut.h"
@@ -24,6 +25,7 @@ const char* kStars =
 Game::Game() {
     initTables();
     for (int i = 0; i < 52; ++i) { perm_[i] = i; faceCard_[i] = -1; }
+    ai::Strategy::get();  // work out the AI's tables now rather than during the first deal
 }
 
 float Game::nowSeconds() {
@@ -248,7 +250,8 @@ void Game::computeResults() {
 }
 
 // ---------------------------------------------------------------------------
-// AI: best rank still reachable (0x401300).
+// Best rank still reachable (0x401300). The original's AI decided by this; now
+// it is only printed in the console log, as a hint.
 //   newCard          - card being considered (-1 = none)
 //   deckCardRevealed - 1 when the drawn deck card is face up (exclude it)
 //   verbose          - 1 prints the grid of cards still available
@@ -675,6 +678,35 @@ void Game::printStandings() const {
     }
 }
 
+// What the computer player gets to know: exactly what everybody can see. Cards
+// that are face down (in any hand, its own included) or in the deck are left out.
+ai::Table Game::visibleTable(int offered, bool drawn) const {
+    static_assert(ai::kPlayers == kSeats, "poker_ai.hpp plays a four-seat game");
+    ai::Table t;
+    t.current = current_;
+    t.turnsLeft = 5 * kSeats - (round_ * kSeats + turnInRound_);
+    t.offered = offered;
+    t.drawn = drawn;
+    for (int s = 0; s < kSeats * 5; ++s) {
+        if (faceDown_[s] != 0) continue;
+        t.hands[s / 5].add(hand_[s]);
+        t.seen[hand_[s]] = true;
+    }
+    for (int i = 0; i < discardCount_; ++i) t.seen[discard_[i]] = true;
+    t.seen[offered] = true;
+    return t;
+}
+
+// Lets the AI work for one slice; true while it is not ready to answer. It
+// always takes kThink so that its turns can be followed. A very slow computer
+// gets the same time again and then has to go with what it has.
+bool Game::aiWorking() {
+    if (!aiSearch_.finished()) aiSearch_.step(kAiSlice);
+    const float now = nowSeconds();
+    if (!(aiDeadline_ <= now)) return true;
+    return !aiSearch_.finished() && now < aiDeadline_ + kThink;
+}
+
 // ---------------------------------------------------------------------------
 // Turn state machine (body of the display callback after drawing, 0x4043f8..)
 // ---------------------------------------------------------------------------
@@ -684,61 +716,19 @@ void Game::advance(int clicked, int clickSlot) {
         return (float)((r / 99.0 * 2.0 + 2.0) * scale_);
     };
 
-    // AI turn: shared decision for "take discard?" (state 1) and "keep deck card?" (state 2).
-    auto aiDecide = [&](bool deckPhase, int offered) -> int {
-        const char* noun = deckPhase ? "deck" : "discard";
-        const int revealed = deckPhase ? 1 : 0;
-        if (round_ == 0) {
-            if (cachedRank_ == 9 || value_[offered] >= 8) {
-                cout << "Keeping " << noun << " card: Makes royal flush, or is ten or higher..." << endl;
-                return 1;
-            }
-            cout << "Ignoring " << noun << " card: Does not make royal flush, nor is ten or higher..." << endl;
-            return 0;
-        }
-        cout << "Old hand: ";
-        int oldRank = bestPossibleRank(current_, -1, revealed, 0);
-        cout << endl << "Old hand best possible rank: ";
-        printRank(oldRank);
-        cout << endl;
-        if (oldRank <= cachedRank_) {
-            cout << "Keeping " << noun << " card: New hand is equal in rank to old hand." << endl;
-            return 1;
-        }
-        cout << "Old hand is better than new hand. Comparing new hand to opponents' hands..." << endl;
-        int numBetter = 0;
-        for (int i = 0; i < numPlayers_; ++i) {
-            if (i == current_) continue;
-            cout << "P" << (i + 1) << ": ";
-            int r = bestPossibleRank(i, -1, revealed, 0);
-            cout << " (";
-            printRank(r);
-            cout << ")" << endl;
-            if (r == cachedRank_) {
-                bool oppAllUp = true;
-                for (int k = 0; k < 5; ++k) if (faceDown_[i * 5 + k] != 0) oppAllUp = false;
-                if (round_ == 4 && oppAllUp) {
-                    // Last round, opponent fully revealed: compare actual hands, with the
-                    // offered card dropped into our first face-down slot.
-                    int mine[5], theirs[5];
-                    for (int k = 0; k < 5; ++k) { mine[k] = hand_[current_ * 5 + k]; theirs[k] = hand_[i * 5 + k]; }
-                    for (int k = 0; k < 5; ++k)
-                        if (faceDown_[current_ * 5 + k] == 1) { mine[k] = offered; break; }
-                    Result me = scoreHand(current_, mine);
-                    Result them = scoreHand(i, theirs);
-                    if (them.tiebreak > me.tiebreak) numBetter++;
-                }
-            } else if (r > cachedRank_) {
-                numBetter++;
-            }
-        }
-        cout << "Num better " << numBetter << endl;
-        if (numBetter == 0) {
-            cout << "Keeping " << noun << " card: No better opponent hands." << endl;
-            return 1;
-        }
-        cout << "Ignoring " << noun << " card: Better opponent hands." << endl;
-        return 0;
+    // AI turn: take the discard (state 1) / keep the deck card (state 2)?
+    auto aiStart = [&](bool deckPhase, int offered) {
+        aiThinking_ = 1;
+        aiDeadline_ = (float)(nowSeconds() + kThink);
+        aiSearch_.start(visibleTable(offered, deckPhase), kAiPlayouts, rng_);
+    };
+    auto aiAnswer = [&](bool deckPhase) -> int {
+        const bool yes = aiSearch_.answer();
+        auto percent = [](double x) { return (int)(x * 100.0 + 0.5); };
+        cout << (yes ? "Keeping " : "Ignoring ") << (deckPhase ? "deck" : "discard")
+             << " card: estimated chance to win " << percent(aiSearch_.yesChance()) << "% with it, "
+             << percent(aiSearch_.noChance()) << "% without." << endl;
+        return yes ? 1 : 0;
     };
 
     auto announce = [&](bool deckPhase, int offered) {
@@ -772,12 +762,11 @@ void Game::advance(int clicked, int clickSlot) {
             if (type == 1) {
                 if (aiThinking_ == 0) {
                     if (cachedRank_ == -1) announce(false, offered);
-                    aiThinking_ = 1;
-                    aiDeadline_ = (float)(nowSeconds() + kThink);
+                    aiStart(false, offered);
                     return;
                 }
-                if (!(aiDeadline_ <= nowSeconds())) return;
-                discardChoice_ = aiDecide(false, offered);
+                if (aiWorking()) return;
+                discardChoice_ = aiAnswer(false);
                 cachedRank_ = -1;
                 aiThinking_ = 0;
                 return;
@@ -830,12 +819,11 @@ void Game::advance(int clicked, int clickSlot) {
             if (type == 1) {
                 if (aiThinking_ == 0) {
                     if (cachedRank_ == -1) announce(true, offered);
-                    aiThinking_ = 1;
-                    aiDeadline_ = (float)(nowSeconds() + kThink);
+                    aiStart(true, offered);
                     return;
                 }
-                if (!(aiDeadline_ <= nowSeconds())) return;
-                deckChoice_ = aiDecide(true, offered);
+                if (aiWorking()) return;
+                deckChoice_ = aiAnswer(true);
                 cachedRank_ = -1;
                 aiThinking_ = 0;
                 return;
@@ -891,6 +879,7 @@ void Game::advance(int clicked, int clickSlot) {
                     return;
                 }
                 if (!(aiDeadline_ <= nowSeconds())) return;
+                // Nobody knows anything about the face-down cards, so any will do.
                 do {
                     targetSlot_ = msvcRand() % 5;
                 } while (faceDown_[current_ * 5 + targetSlot_] != 1);

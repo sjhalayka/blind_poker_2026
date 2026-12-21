@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "net.hpp"
+#include "poker_ai.hpp"
 #include "renderer.hpp"
 
 class Game {
@@ -136,6 +137,8 @@ private:
     void initTables();
     void deal();
     void advance(int clicked, int clickSlot);
+    ai::Table visibleTable(int offered, bool drawn) const;
+    bool aiWorking();
     int bestPossibleRank(int player, int newCard, int deckCardRevealed, int verbose);
     static void sortHand(int* c, const int* value, const int* suit);
     Result scoreHand(int player, const int* cards) const;
@@ -235,9 +238,10 @@ private:
     int discardChoice_ = -1;  // 1 = took discard, 0 = drew from deck
     int deckChoice_ = -1;     // 1 = keep drawn card, 0 = throw it away
     int targetSlot_ = -1;     // 0..4, which face-down card to replace / turn over
-    int cachedRank_ = -1;     // AI's "best possible rank" with the offered card
+    int cachedRank_ = -1;     // "best possible rank" with the offered card (console log)
     int aiThinking_ = 0;
     float aiDeadline_ = 0.0f;
+    ai::Search aiSearch_;     // the decision being worked out (poker_ai.hpp)
 
     Result results_[kMaxPlayers] = {};
 
@@ -298,4 +302,9 @@ private:
     static constexpr float kAnim = 0.5f;          // 0x40e050 base animation time
     static constexpr float kThink = 1.5f;         // 0x40e054 AI thinking time
     static constexpr float kHeldGreen = 0.75f;    // 0x40e020: green of the orange "card in hand" frame
+
+    // Computer player: play-outs per decision (more = steadier choices), and the
+    // longest it may work per tick so that drawing and the network keep going.
+    static constexpr int kAiPlayouts = 20000;
+    static constexpr double kAiSlice = 0.004;     // seconds
 };

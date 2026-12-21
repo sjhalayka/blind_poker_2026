@@ -2,8 +2,8 @@
 // hp_glut.exe (2011). See README.md for what was reverse-engineered.
 //
 // Multiplayer over TCP (Winsock 2): pick "Host a network game" or "Join a
-// network game" from the main menu (or start with --host / --join). Playing
-// against the computer works exactly like the original.
+// network game" from the main menu (or start with --host / --join). The
+// rules are those of the original; the computer plays better (poker_ai.hpp).
 
 
 
